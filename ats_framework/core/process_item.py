@@ -146,11 +146,8 @@ def build_rows(submission: dict) -> list[dict]:
     return [{col: row.get(col, "") for col in COLUMNS} for row in rows]
 
 
-def fetch_existing_sids(sharepoint: Sharepoint) -> set[int] | None:
-    """
-    Return the submission IDs already in the Excel file,
-    or None if the file does not exist yet.
-    """
+def fetch_existing_sheet(sharepoint: Sharepoint) -> pd.DataFrame | None:
+    """Return the sheet with submissions, or None if the file does not exist yet."""
     files = sharepoint.fetch_files_list(folder_name=config.SHAREPOINT_FOLDER_NAME)
     if files is None:
         raise ProcessError(
@@ -166,9 +163,29 @@ def fetch_existing_sids(sharepoint: Sharepoint) -> set[int] | None:
     if content is None:
         raise ProcessError(f"Could not download '{config.EXCEL_FILE_NAME}'")
 
-    df = pd.read_excel(BytesIO(content), sheet_name=config.EXCEL_SHEET_NAME)
+    return pd.read_excel(BytesIO(content), sheet_name=config.EXCEL_SHEET_NAME)
 
+
+def get_sids(df: pd.DataFrame) -> set[int]:
+    """Return the submission IDs already in the sheet."""
     return set(pd.to_numeric(df[SID_COLUMN], errors="coerce").dropna().astype(int))
+
+
+def validate_headers(headers: list[str]) -> None:
+    """
+    Check that the sheet starts with the expected columns.
+
+    Case workers may add their own columns after them, e.g. "Tilmelding til
+    udbud". Those are left blank on new rows and otherwise kept as is.
+    """
+    found = headers[: len(COLUMNS)]
+    if found != COLUMNS:
+        raise ProcessError(
+            f"Header mismatch in sheet '{config.EXCEL_SHEET_NAME}'! "
+            f"Extra columns are only allowed after the expected ones.\n"
+            f"Expected: {COLUMNS}\n"
+            f"Found:    {headers}"
+        )
 
 
 def create_excel_file(sharepoint: Sharepoint, rows: list[dict]) -> None:
@@ -241,13 +258,13 @@ def process_item(item_data: dict, item_reference: str):
     rows = build_rows(item_data)
     sid = int(item_data["sid"])
 
-    existing_sids = fetch_existing_sids(sharepoint)
+    existing_sheet = fetch_existing_sheet(sharepoint)
 
-    if existing_sids is None:
+    if existing_sheet is None:
         logger.info("Creating '%s' with submission %s", config.EXCEL_FILE_NAME, sid)
         create_excel_file(sharepoint, rows)
 
-    elif sid in existing_sids:
+    elif sid in get_sids(existing_sheet):
         logger.info(
             "Submission %s (%s) already in '%s' - skipping",
             sid,
@@ -257,9 +274,10 @@ def process_item(item_data: dict, item_reference: str):
         return
 
     else:
+        validate_headers(list(existing_sheet.columns))
+
         logger.info("Appending %d rows for submission %s", len(rows), sid)
         sharepoint.append_row_to_sharepoint_excel(
-            required_headers=COLUMNS,
             folder_name=config.SHAREPOINT_FOLDER_NAME,
             excel_file_name=config.EXCEL_FILE_NAME,
             sheet_name=config.EXCEL_SHEET_NAME,
